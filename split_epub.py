@@ -551,7 +551,7 @@ def find_book_cover(book_toc, spine_docs, manifest, opf_path, z):
     """
     cover_entry = None
     for entry in book_toc:
-        if '封面' in entry['title']:
+        if '封面' in entry['title'] or 'cover' in entry['title'].lower():
             cover_entry = entry
             break
             
@@ -712,13 +712,13 @@ def split_epub(src_path):
         # Method 1: Robust Cover-Page-Based partitioning from '总目录' (TOC HTML)
         # This is the algorithm requested by the user.
         total_toc_path = None
-        # Try to find a document containing '<title>总目录</title>'
+        # Try to find a document containing a catalog title (e.g., 总目录, 目录, Contents, TOC)
         for doc in spine_docs:
             doc_zip_path = resolve_href(doc['href'], opf_path)
             if doc_zip_path in namelist:
                 try:
                     content = z.read(doc_zip_path).decode('utf-8', errors='replace')
-                    if re.search(r'<title>\s*总目录\s*</title>', content, re.IGNORECASE):
+                    if re.search(r'<title>\s*(总目录|目录|Contents|TOC|Table of Contents)\s*</title>', content, re.IGNORECASE):
                         total_toc_path = doc['href']
                         break
                 except Exception:
@@ -739,38 +739,49 @@ def split_epub(src_path):
                 # Check for each link if we can find a cover page
                 spine_zip_paths = [resolve_href(doc['href'], opf_path) for doc in spine_docs]
                 
-                cover_search_results = []
+                # Sort catalog links by their target spine index to establish boundaries
+                link_targets = []
                 for href, text in catalog_links:
                     target_file = href.split('#')[0]
                     resolved_target = resolve_href(target_file, total_toc_path)
                     resolved_target_zip = resolve_href(resolved_target, opf_path)
-                    
                     if resolved_target_zip in spine_zip_paths:
                         idx = spine_zip_paths.index(resolved_target_zip)
-                        # Outward search for a page containing <title>封面</title>
-                        found_cover_idx = -1
-                        max_offset = max(idx, len(spine_zip_paths) - 1 - idx)
-                        for offset in range(max_offset + 1):
-                            for sign in (-1, 1) if offset > 0 else (0,):
-                                check_idx = idx + sign * offset
-                                if 0 <= check_idx < len(spine_zip_paths):
-                                    check_zip_path = spine_zip_paths[check_idx]
-                                    try:
-                                        check_content = z.read(check_zip_path).decode('utf-8', errors='replace')
-                                        if re.search(r'<title>\s*封面\s*</title>', check_content, re.IGNORECASE):
-                                            found_cover_idx = check_idx
-                                            break
-                                    except Exception:
-                                        pass
-                            if found_cover_idx != -1:
-                                break
-                                
+                        link_targets.append((idx, href, text))
+                
+                link_targets.sort(key=lambda x: x[0])
+                
+                cover_search_results = []
+                for i, (idx, href, text) in enumerate(link_targets):
+                    # Boundaries: prevent crossing another sub-book's target index
+                    lower_bound = link_targets[i-1][0] if i > 0 else 0
+                    upper_bound = link_targets[i+1][0] if i + 1 < len(link_targets) else len(spine_zip_paths)
+                    
+                    found_cover_idx = -1
+                    # Limit maximum search offset to a reasonable threshold (e.g. 5 pages) to avoid false matches
+                    max_offset = min(5, max(idx - lower_bound, upper_bound - 1 - idx))
+                    
+                    for offset in range(max_offset + 1):
+                        for sign in (-1, 1) if offset > 0 else (0,):
+                            check_idx = idx + sign * offset
+                            if lower_bound <= check_idx < upper_bound:
+                                check_zip_path = spine_zip_paths[check_idx]
+                                try:
+                                    check_content = z.read(check_zip_path).decode('utf-8', errors='replace')
+                                    if re.search(r'<title>\s*(封面|cover)\s*</title>', check_content, re.IGNORECASE):
+                                        found_cover_idx = check_idx
+                                        break
+                                except Exception:
+                                    pass
                         if found_cover_idx != -1:
-                            cover_search_results.append({
-                                'title': text,
-                                'cover_spine_idx': found_cover_idx,
-                                'cover_zip_path': spine_zip_paths[found_cover_idx]
-                            })
+                            break
+                            
+                    final_cover_idx = found_cover_idx if found_cover_idx != -1 else idx
+                    cover_search_results.append({
+                        'title': text,
+                        'cover_spine_idx': final_cover_idx,
+                        'cover_zip_path': spine_zip_paths[final_cover_idx]
+                    })
                             
                 if cover_search_results:
                     cover_search_results.sort(key=lambda x: x['cover_spine_idx'])

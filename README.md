@@ -13,8 +13,8 @@ A highly robust and automated Python utility designed to split multi-book combin
     *   Automatically creates a subfolder named after the combined EPUB file to store the extracted individual volumes neatly.
 *   **📖 "总目录" 智能解析与封面页扩散搜索 (Smart TOC Parsing & Cover Page Outward Search)**:
     *   优先解析书籍内部包含 `<title>总目录</title>` 的 HTML 页面，提取子书链接（如指向 `part0002.html`）与书名。
-    *   **扩散式封面定位**：若链接的目标页不含封面，会自动向外（前向/后向）交替扩散搜索最近的包含 `<title>封面</title>` 的页面（如 `part0001.html`），并将其作为子书的物理起点与封面来源。
-    *   Prioritizes parsing the HTML catalog page and extracts sub-book links. If a link target does not contain a cover, the tool performs an outward (backward/forward) search to find the nearest page containing `<title>封面</title>` as the sub-book's start and cover source.
+    *   **扩散式封面定位**：若链接的目标页不含封面，会自动向外（前向/后向）交替扩散搜索最近的包含 `<title>封面</title>` 或 `<title>Cover</title>`（不区分大小写）的页面（如 `part0001.html`），并将其作为子书的物理起点与封面来源。
+    *   Prioritizes parsing the HTML catalog page and extracts sub-book links. If a link target does not contain a cover, the tool performs an outward (backward/forward) search to find the nearest page containing `<title>封面</title>` or `<title>Cover</title>` (case-insensitive) as the sub-book's start and cover source.
 *   **🎯 章节范围精确切片 (Precise Boundary Slicing)**:
     *   **封面物理分块法（首选）**：根据搜索到的各子书封面页在全书 Spine（阅读顺序）中的索引位置，实现天然的正文物理分块（区间为 `[当前封面页, 下一本书封面页)`）。所有归属于该区间的 HTML 文档和 TOC 目录条目都会自动切分出来。
     *   **章节内容匹配法（平滑降级）**：若未找到总目录或封面页定位失效，自动降级为原有的 NCX 标题与内容关键字匹配机制，向后扫描至最末尾出现的 **“索引”**、**“附录”** 或 **“封底”**。
