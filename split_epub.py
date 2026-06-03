@@ -705,18 +705,176 @@ def split_epub(src_path):
             print("  ERROR: No TOC entries found")
             sys.exit(1)
 
-        # Get book titles from '总目录' HTML page
-        book_titles = get_book_titles(toc_entries, opf_path, z)
-        print(f"  Book titles found in '总目录': {book_titles}")
-
-        # Find book sections
-        book_sections = find_book_sections_from_titles(toc_entries, book_titles)
-        print(f"  Books mapped to TOC sections: {len(book_sections)}")
-        for idx, (start, end, title) in enumerate(book_sections):
-            print(f"    {idx+1}. {title} (TOC {start}-{end})")
-        if not book_sections:
-            print("  ERROR: Could not identify book sections")
-            sys.exit(1)
+        # Determine Book Partitioning (Spine ranges & Book TOCs & Covers)
+        partitioned_books = []
+        use_cover_partition = False
+        
+        # Method 1: Robust Cover-Page-Based partitioning from '总目录' (TOC HTML)
+        # This is the algorithm requested by the user.
+        total_toc_path = None
+        # Try to find a document containing '<title>总目录</title>'
+        for doc in spine_docs:
+            doc_zip_path = resolve_href(doc['href'], opf_path)
+            if doc_zip_path in namelist:
+                try:
+                    content = z.read(doc_zip_path).decode('utf-8', errors='replace')
+                    if re.search(r'<title>\s*总目录\s*</title>', content, re.IGNORECASE):
+                        total_toc_path = doc['href']
+                        break
+                except Exception:
+                    pass
+        
+        if total_toc_path:
+            total_toc_zip_path = resolve_href(total_toc_path, opf_path)
+            try:
+                html_content = z.read(total_toc_zip_path).decode('utf-8', errors='replace')
+                # Extract links: <a href="link">title</a>
+                catalog_links = []
+                for match in re.finditer(r'<a\s+href="([^"]+)"[^>]*>(.*?)</a>', html_content, re.DOTALL):
+                    href = match.group(1).strip()
+                    text = re.sub(r'<[^>]+>', '', match.group(2)).strip()
+                    if text and text not in ('总目录', '目录', '返回', '首页', '封面', '封底'):
+                        catalog_links.append((href, text))
+                
+                # Check for each link if we can find a cover page
+                spine_zip_paths = [resolve_href(doc['href'], opf_path) for doc in spine_docs]
+                
+                cover_search_results = []
+                for href, text in catalog_links:
+                    target_file = href.split('#')[0]
+                    resolved_target = resolve_href(target_file, total_toc_path)
+                    resolved_target_zip = resolve_href(resolved_target, opf_path)
+                    
+                    if resolved_target_zip in spine_zip_paths:
+                        idx = spine_zip_paths.index(resolved_target_zip)
+                        # Outward search for a page containing <title>封面</title>
+                        found_cover_idx = -1
+                        max_offset = max(idx, len(spine_zip_paths) - 1 - idx)
+                        for offset in range(max_offset + 1):
+                            for sign in (-1, 1) if offset > 0 else (0,):
+                                check_idx = idx + sign * offset
+                                if 0 <= check_idx < len(spine_zip_paths):
+                                    check_zip_path = spine_zip_paths[check_idx]
+                                    try:
+                                        check_content = z.read(check_zip_path).decode('utf-8', errors='replace')
+                                        if re.search(r'<title>\s*封面\s*</title>', check_content, re.IGNORECASE):
+                                            found_cover_idx = check_idx
+                                            break
+                                    except Exception:
+                                        pass
+                            if found_cover_idx != -1:
+                                break
+                                
+                        if found_cover_idx != -1:
+                            cover_search_results.append({
+                                'title': text,
+                                'cover_spine_idx': found_cover_idx,
+                                'cover_zip_path': spine_zip_paths[found_cover_idx]
+                            })
+                            
+                if cover_search_results:
+                    cover_search_results.sort(key=lambda x: x['cover_spine_idx'])
+                    # Now build partitions
+                    for i, res in enumerate(cover_search_results):
+                        spine_start = res['cover_spine_idx']
+                        if i + 1 < len(cover_search_results):
+                            spine_end = cover_search_results[i+1]['cover_spine_idx']
+                        else:
+                            spine_end = len(spine_docs)
+                        
+                        # Find cover image in the cover page
+                        book_cover_item_id = None
+                        book_cover_href = None
+                        cover_zip_path = res['cover_zip_path']
+                        try:
+                            cover_content = z.read(cover_zip_path).decode('utf-8', errors='replace')
+                            img_src = None
+                            img_match = re.search(r'<img\b[^>]*src=["\']([^"\']+)["\']', cover_content)
+                            if img_match:
+                                img_src = img_match.group(1)
+                            else:
+                                svg_match = re.search(r'<image\b[^>]*xlink:href=["\']([^"\']+)["\']', cover_content)
+                                if svg_match:
+                                    img_src = svg_match.group(1)
+                                    
+                            if img_src:
+                                cover_page_href = spine_docs[spine_start]['href']
+                                resolved_img_href = resolve_href(img_src, cover_page_href)
+                                for eid, item in manifest.items():
+                                    if item['href'].rstrip('/') == resolved_img_href.rstrip('/'):
+                                        book_cover_item_id = eid
+                                        book_cover_href = item['href']
+                                        break
+                        except Exception:
+                            pass
+                            
+                        book_toc = []
+                        for entry in toc_entries:
+                            pos = find_spine_position(entry['src'], spine_docs, z, opf_path)
+                            if spine_start <= pos < spine_end:
+                                book_toc.append(entry)
+                                
+                        partitioned_books.append({
+                            'title': res['title'],
+                            'spine_start': spine_start,
+                            'spine_end': spine_end,
+                            'book_toc': book_toc,
+                            'cover_item_id': book_cover_item_id,
+                            'cover_href': book_cover_href
+                        })
+                    use_cover_partition = True
+                    print(f"  [SUCCESS] Partitioned into {len(partitioned_books)} books using cover page strategy.")
+            except Exception as e:
+                print(f"  [WARNING] Cover page partition failed: {e}. Falling back to NCX method.")
+                
+        if not use_cover_partition:
+            # Fallback to the original TOC title-matching partition logic
+            book_titles = get_book_titles(toc_entries, opf_path, z)
+            print(f"  Book titles found in '总目录': {book_titles}")
+            
+            book_sections = find_book_sections_from_titles(toc_entries, book_titles)
+            print(f"  Books mapped to TOC sections: {len(book_sections)}")
+            if not book_sections:
+                print("  ERROR: Could not identify book sections")
+                sys.exit(1)
+                
+            toc_to_spine = []
+            for entry in toc_entries:
+                toc_to_spine.append(
+                    find_spine_position(entry['src'], spine_docs, z, opf_path))
+                    
+            for book_idx, (toc_start, toc_end, book_title) in enumerate(book_sections):
+                book_toc = toc_entries[toc_start:toc_end]
+                spine_positions = [toc_to_spine[i]
+                                   for i in range(toc_start, toc_end)
+                                   if toc_to_spine[i] >= 0]
+                if spine_positions:
+                    spine_start = min(spine_positions)
+                    spine_end = max(spine_positions) + 1
+                else:
+                    spine_start = 0
+                    first_bt = book_toc[0]['title']
+                    for j, doc in enumerate(spine_docs):
+                        try:
+                            doc_zip_path = resolve_href(doc['href'], opf_path)
+                            content = z.read(doc_zip_path).decode('utf-8', errors='replace')
+                            if first_bt and first_bt[:40] in content[:1000]:
+                                spine_start = j
+                                break
+                        except Exception:
+                            pass
+                    spine_end = len(spine_docs)
+                spine_start = max(0, spine_start)
+                spine_end = min(spine_end, len(spine_docs))
+                
+                partitioned_books.append({
+                    'title': book_title,
+                    'spine_start': spine_start,
+                    'spine_end': spine_end,
+                    'book_toc': book_toc,
+                    'cover_item_id': None,
+                    'cover_href': None
+                })
 
         # Find original cover image if declared globally
         cover_href = None
@@ -744,45 +902,18 @@ def split_epub(src_path):
                     cover_href = name
                     break
 
-        # Map TOC entries to spine positions
-        toc_to_spine = []
-        for entry in toc_entries:
-            toc_to_spine.append(
-                find_spine_position(entry['src'], spine_docs, z, opf_path))
-
         # Generate split epubs
-        for book_idx, (toc_start, toc_end, book_title) in enumerate(
-                book_sections):
+        for book_idx, book_info in enumerate(partitioned_books):
+            book_title = book_info['title']
+            spine_start = book_info['spine_start']
+            spine_end = book_info['spine_end']
+            book_toc = book_info['book_toc']
+            
             safe_title = safe_filename(book_title)
             output_path = output_dir / f"{safe_title}.epub"
-            book_toc = toc_entries[toc_start:toc_end]
-            if not book_toc:
+            if not book_toc and not use_cover_partition:
                 print(f"    [SKIP] No TOC for {book_title}")
                 continue
-
-            # Find spine range by matching TOC srcs
-            spine_positions = [toc_to_spine[i]
-                               for i in range(toc_start, toc_end)
-                               if toc_to_spine[i] >= 0]
-            if spine_positions:
-                spine_start = min(spine_positions)
-                spine_end = max(spine_positions) + 1
-            else:
-                spine_start = 0
-                first_bt = book_toc[0]['title']
-                for j, doc in enumerate(spine_docs):
-                    try:
-                        doc_zip_path = resolve_href(doc['href'], opf_path)
-                        content = z.read(doc_zip_path).decode(
-                            'utf-8', errors='replace')
-                        if first_bt and first_bt[:40] in content[:1000]:
-                            spine_start = j
-                            break
-                    except Exception:
-                        pass
-                spine_end = len(spine_docs)
-            spine_start = max(0, spine_start)
-            spine_end = min(spine_end, len(spine_docs))
 
             # Collect resources
             spine_ids = set()
@@ -791,16 +922,23 @@ def split_epub(src_path):
                 if si < len(spine_docs):
                     spine_ids.add(spine_docs[si]['id'])
                     keep_ids.add(spine_docs[si]['id'])
-            for i in range(toc_start, toc_end):
-                if toc_to_spine[i] >= 0:
-                    sid = spine_docs[toc_to_spine[i]]['id']
+                    
+            # Also add resources from book_toc targets
+            for entry in book_toc:
+                pos = find_spine_position(entry['src'], spine_docs, z, opf_path)
+                if pos >= 0:
+                    sid = spine_docs[pos]['id']
                     spine_ids.add(sid)
                     keep_ids.add(sid)
 
             # Find book-specific cover
-            book_cover_item_id, book_cover_href = find_book_cover(
-                book_toc, spine_docs[spine_start:spine_end], manifest, opf_path, z
-            )
+            if book_info['cover_item_id']:
+                book_cover_item_id = book_info['cover_item_id']
+                book_cover_href = book_info['cover_href']
+            else:
+                book_cover_item_id, book_cover_href = find_book_cover(
+                    book_toc, spine_docs[spine_start:spine_end], manifest, opf_path, z
+                )
             if book_cover_item_id:
                 print(f"    Found individual cover for '{book_title}': {book_cover_href}")
 
@@ -859,7 +997,7 @@ def split_epub(src_path):
             # 1-to-1 precise index mapping for authors
             # 1对1进行作者名与分册的序列顺序精确匹配绑定
             book_creator = None
-            if len(creators) == len(book_sections) and book_idx < len(creators):
+            if len(creators) == len(partitioned_books) and book_idx < len(creators):
                 book_creator = creators[book_idx]
             elif creators:
                 book_creator = creators[0]

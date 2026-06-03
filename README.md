@@ -11,17 +11,17 @@ A highly robust and automated Python utility designed to split multi-book combin
 *   **📂 同名目录自动管理 (Auto-Directory Isolation)**:
     *   根据输入的 `<合集书名>.epub` 自动在当前路径下建立同名文件夹，将所有拆分出的单本电子书整齐地归档在内。
     *   Automatically creates a subfolder named after the combined EPUB file to store the extracted individual volumes neatly.
-*   **📖 "总目录" 智能解析 (Smart TOC Title Parsing)**:
-    *   优先且深入地解析书籍内部的 `"总目录"` HTML 页面链接，高精度提取合集中每一本书的准确标题。
-    *   当缺少标准 HTML 总目录时，自动平滑降级（Fallback）解析 NCX 导航表中深度为 0 的顶级节点作为书籍名称。
-    *   Prioritizes parsing the HTML "Table of Contents" page to extract exact titles. Automatically falls back to parsing root-level NCX navigation nodes if needed.
+*   **📖 "总目录" 智能解析与封面页扩散搜索 (Smart TOC Parsing & Cover Page Outward Search)**:
+    *   优先解析书籍内部包含 `<title>总目录</title>` 的 HTML 页面，提取子书链接（如指向 `part0002.html`）与书名。
+    *   **扩散式封面定位**：若链接的目标页不含封面，会自动向外（前向/后向）交替扩散搜索最近的包含 `<title>封面</title>` 的页面（如 `part0001.html`），并将其作为子书的物理起点与封面来源。
+    *   Prioritizes parsing the HTML catalog page and extracts sub-book links. If a link target does not contain a cover, the tool performs an outward (backward/forward) search to find the nearest page containing `<title>封面</title>` as the sub-book's start and cover source.
 *   **🎯 章节范围精确切片 (Precise Boundary Slicing)**:
-    *   **起始点**: 自动对准与总目录书名完全匹配的章节。
-    *   **终点点**: 智能向后扫描并停留在最末尾出现的 **“索引”**、**“附录”** 或 **“封底”** 章节，确保正文与附录完整无缺，绝不越界或截断。
-    *   Sets boundaries starting exactly at the matching book title, scanning forward to end precisely after the final occurrence of **"Index"** (索引) or **"Back Cover"** (封底).
+    *   **封面物理分块法（首选）**：根据搜索到的各子书封面页在全书 Spine（阅读顺序）中的索引位置，实现天然的正文物理分块（区间为 `[当前封面页, 下一本书封面页)`）。所有归属于该区间的 HTML 文档和 TOC 目录条目都会自动切分出来。
+    *   **章节内容匹配法（平滑降级）**：若未找到总目录或封面页定位失效，自动降级为原有的 NCX 标题与内容关键字匹配机制，向后扫描至最末尾出现的 **“索引”**、**“附录”** 或 **“封底”**。
+    *   **Physical Cover Partitioning (Preferred)**: Naturally divides the book's reading order (Spine) into ranges `[current cover page, next cover page)`. **TOC Content Matching (Fallback)**: Falls back to searching the NCX TOC structure and scanning for terminal markers like "Index" (索引) or "Back Cover" (封底).
 *   **🎨 独创的高清封面自动提取与匹配 (Individual Cover Extraction)**:
-    *   动态分析该书的首个主页面或章节目录中的 "封面" 元素，并深度扫描 HTML 与 SVG 标签，从中提取出该分册特有的高清内页插图作为其专有封面。
-    *   Dynamically traces the standalone book's first pages/SVG structures to isolate and set its own high-resolution cover image.
+    *   从确定的物理封面页中，深度解析 HTML/SVG 标签结构中的第一个 `<img>` 标签或 `<image>` 容器，高精度提取其特有的高清插图并绑定为分册封面。
+    *   Analyzes the resolved cover HTML/SVG structures to isolate and extract the precise cover image for each individual book.
 *   **✍️ 1对1作者信息精准映射 (1-to-1 Author Metadata Mapping)**:
     *   智能解析原合集中的作者列表（`dc:creator`），根据书籍索引序列进行 **1-to-1** 精确绑定，并完美恢复了符合 W3C 标准的 OPF `metadata` 元数据容器与所有命名空间。
     *   Parses combined OPF authors and performs a 1-to-1 positional mapping, outputting validated, fully standard OPF namespaces.
@@ -75,8 +75,8 @@ graph TD
     A[输入 epub 路径] --> B[解析 container.xml 查找 OPF 路径]
     B --> C[读取并解析 OPF Manifest / Spine 结构]
     C --> D[加载 NCX 获取完整目录树]
-    D --> E[解析 '总目录' HTML / NCX 顶级项获得所有子书标题]
-    E --> F[精确定位每本书的 Spine 切片区间 [Start -> 索引/封底]]
+    D --> E[解析 '总目录' HTML 链接，向外扩散搜索最近的封面页作为物理起点；若定位失效则降级到 NCX 匹配]
+    E --> F[基于封面页定位的 Spine 物理位置对子书进行精确切片分块]
     F --> G[针对每本书循环处理]
     G --> H[抽取书籍对应目录树并重新排列 playOrder]
     G --> I[扫描对应章节 HTML 文件中的所有图片、CSS 等资源并添加至打包清单]
@@ -88,11 +88,11 @@ graph TD
 ### 📋 关键内部方法说明 (Core Methods Summary)
 
 *   **`split_epub(src_path)`**:
-    主入口函数。负责整个 EPUB 压缩包文件的解压、根描述信息解析、目录映射、分卷生成与写入管理。
+    主入口函数。负责整个 EPUB 压缩包文件的解压、根描述信息解析。引入了全新的“基于总目录链接 + 扩散搜索封面页”的物理起点切分策略，确保多册书籍的高精度无损分割。
 *   **`get_book_titles(toc_entries, opf_path, z)`**:
-    从电子书内部抓取 `总目录` 页面链接，高精准解析合集里包含的全部书籍名称。
+    （降级方案使用）从电子书内部抓取 `总目录` 页面链接，高精准解析合集里包含的全部书籍名称。
 *   **`find_book_sections_from_titles(toc_entries, book_titles)`**:
-    计算每本书在整体导航目录中的起止偏移量，以“索引”或“封底”为明确截止点。
+    （降级方案使用）计算每本书在整体导航目录中的起止偏移量，以“索引”或“封底”为明确截止点。
 *   **`build_ncx_for_book(ncx_text, book_toc, book_title)`**:
     将子树 XML 提取、过滤、修剪，最后重组为针对该独立单本的、符合规范的高级多层级目录。
 *   **`find_book_cover(book_toc, spine_docs, manifest, opf_path, z)`**:
